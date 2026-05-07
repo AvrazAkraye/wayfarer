@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wayfarer — Baker Scene ASR Test</title>
+<style>
+  :root { color-scheme: light; }
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 640px; margin: 1.5rem auto; padding: 0 1rem; line-height: 1.5; color: #222; }
+  h1 { font-size: 1.4rem; }
+  .note { background: #fff8dc; border-left: 4px solid #d4a017; padding: 0.75rem 1rem; font-size: 0.95rem; margin-bottom: 1.5rem; }
+  .scene { background: #f4ead6; border: 2px solid #c4a661; padding: 1.25rem; border-radius: 8px; }
+  .baker-line { font-style: italic; margin-bottom: 1rem; color: #5a3a10; }
+  .target { font-size: 1.4rem; margin: 1rem 0; padding: 1rem; background: white; border-radius: 4px; border: 1px solid #ddd; }
+  .controls { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 1rem 0; }
+  button { font-size: 1.05rem; padding: 0.7rem 1.2rem; border: none; background: #2563eb; color: white; border-radius: 6px; cursor: pointer; }
+  button:hover { background: #1d4ed8; }
+  button:disabled { background: #999; cursor: not-allowed; }
+  button.recording { background: #dc2626; animation: pulse 1s infinite; }
+  button.secondary { background: #6b7280; }
+  button.secondary:hover { background: #4b5563; }
+  @keyframes pulse { 50% { opacity: 0.55; } }
+  .result { margin-top: 1.25rem; }
+  .heard { font-size: 1.05rem; padding: 0.75rem; background: #e0e7ff; border-radius: 4px; margin: 0.5rem 0; }
+  .alts { font-size: 0.9rem; color: #555; padding-left: 0.75rem; }
+  .verdict { font-weight: bold; padding: 0.75rem; border-radius: 4px; margin: 0.5rem 0; }
+  .verdict.good { background: #d1fae5; color: #065f46; }
+  .verdict.partial { background: #fef3c7; color: #92400e; }
+  .verdict.bad { background: #fee2e2; color: #991b1b; }
+  .log { margin-top: 2rem; font-size: 0.9rem; color: #333; }
+  .log table { width: 100%; border-collapse: collapse; }
+  .log th, .log td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+  .log th { background: #eee; }
+  .unsupported { background: #fee; border: 1px solid #fbb; padding: 1rem; border-radius: 4px; }
+  .summary { margin-top: 1rem; padding: 0.75rem; background: #f3f4f6; border-radius: 4px; font-size: 0.95rem; }
+</style>
+</head>
+<body>
+<h1>Wayfarer — Baker Scene ASR Test</h1>
+
+<div class="note">
+  <strong>Goal:</strong> find out whether browser speech recognition can understand your English well enough to be the core game mechanic.
+  Try each prompt 2&ndash;3 times in a normal speaking voice. Watch the similarity scores. If most attempts come back as ✗ Confused, the speech mechanic needs to be redesigned before any game work.
+  <br><br>
+  <strong>Use Chrome on desktop or Android.</strong> Safari and iOS don't support the Web Speech API reliably.
+</div>
+
+<div id="unsupported" class="unsupported" hidden>
+  Your browser doesn't support the Web Speech API. Please open this page in Chrome.
+</div>
+
+<div class="scene">
+  <div class="baker-line">🥖 Baker: "Good morning! What can I get you today?"</div>
+  <p style="margin-bottom: 0.25rem;">Say this:</p>
+  <div class="target" id="target"></div>
+  <div class="controls">
+    <button id="record-btn">🎤 Tap to Speak</button>
+    <button id="next-btn" class="secondary">Next prompt →</button>
+  </div>
+  <div class="result" id="result"></div>
+</div>
+
+<div class="summary" id="summary">No attempts yet.</div>
+
+<div class="log">
+  <h2>Test log</h2>
+  <table>
+    <thead><tr><th>Target</th><th>Heard</th><th>Match</th></tr></thead>
+    <tbody id="log-body"></tbody>
+  </table>
+</div>
+
+<script>
+const PROMPTS = [
+  "I would like a baguette please.",
+  "Can I have two croissants?",
+  "How much is the bread?",
+  "Do you have anything with chocolate?",
+  "I'll take one loaf of brown bread.",
+  "Thank you, have a good day."
+];
+
+let idx = 0;
+let attempts = []; // { target, heard, sim }
+
+const targetEl = document.getElementById('target');
+const resultEl = document.getElementById('result');
+const recordBtn = document.getElementById('record-btn');
+const nextBtn = document.getElementById('next-btn');
+const logBody = document.getElementById('log-body');
+const summaryEl = document.getElementById('summary');
+
+targetEl.textContent = PROMPTS[idx];
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null;
+let isRecording = false;
+
+if (!SR) {
+  document.getElementById('unsupported').hidden = false;
+  recordBtn.disabled = true;
+} else {
+  recognition = new SR();
+  recognition.lang = 'en-US';
+  recognition.interimResults = false;
+  recognition.maxAlternatives = 3;
+  recognition.continuous = false;
+
+  recognition.onresult = (event) => {
+    const alts = Array.from(event.results[0]).map(r => r.transcript);
+    showResult(alts);
+  };
+  recognition.onerror = (event) => {
+    resultEl.innerHTML = `<div class="verdict bad">Recognition error: ${event.error}. ${event.error === 'not-allowed' ? 'You need to allow microphone access.' : ''}</div>`;
+    stopRecordingUI();
+  };
+  recognition.onend = () => {
+    stopRecordingUI();
+  };
+}
+
+function normalize(s) {
+  return s.toLowerCase().replace(/[.,!?'"\-]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function tokenSimilarity(target, heard) {
+  const t = normalize(target).split(' ').filter(Boolean);
+  const h = normalize(heard).split(' ').filter(Boolean);
+  if (t.length === 0) return 0;
+  const heardSet = new Set(h);
+  const matched = t.filter(tok => heardSet.has(tok)).length;
+  return matched / t.length;
+}
+
+function showResult(alternatives) {
+  const target = PROMPTS[idx];
+  const best = alternatives[0] || '';
+  const sim = tokenSimilarity(target, best);
+  let verdict, klass;
+  if (sim >= 0.75) { verdict = '✓ Good — baker understands you'; klass = 'good'; }
+  else if (sim >= 0.45) { verdict = '~ Partial — baker looks unsure, asks again'; klass = 'partial'; }
+  else { verdict = '✗ Confused — baker doesn\'t understand'; klass = 'bad'; }
+
+  let html = `<div class="heard"><strong>Heard:</strong> "${escapeHtml(best)}"</div>`;
+  if (alternatives.length > 1) {
+    html += `<div class="alts">Other guesses: ${alternatives.slice(1).map(a => '"'+escapeHtml(a)+'"').join(', ')}</div>`;
+  }
+  html += `<div class="verdict ${klass}">${verdict} &mdash; ${(sim*100).toFixed(0)}% of expected words matched</div>`;
+  resultEl.innerHTML = html;
+
+  attempts.push({ target, heard: best, sim });
+  updateLog();
+  updateSummary();
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function updateLog() {
+  logBody.innerHTML = '';
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const a = attempts[i];
+    const row = document.createElement('tr');
+    const cls = a.sim >= 0.75 ? 'good' : a.sim >= 0.45 ? 'partial' : 'bad';
+    row.innerHTML = `<td>${escapeHtml(a.target)}</td><td>${escapeHtml(a.heard)}</td><td><span class="verdict ${cls}" style="display:inline-block; padding:0.15rem 0.4rem; font-size:0.85rem;">${(a.sim*100).toFixed(0)}%</span></td>`;
+    logBody.appendChild(row);
+  }
+}
+
+function updateSummary() {
+  if (attempts.length === 0) { summaryEl.textContent = 'No attempts yet.'; return; }
+  const good = attempts.filter(a => a.sim >= 0.75).length;
+  const partial = attempts.filter(a => a.sim >= 0.45 && a.sim < 0.75).length;
+  const bad = attempts.filter(a => a.sim < 0.45).length;
+  const avg = attempts.reduce((s, a) => s + a.sim, 0) / attempts.length;
+  summaryEl.innerHTML = `<strong>${attempts.length}</strong> attempts — ✓ ${good} good, ~ ${partial} partial, ✗ ${bad} confused. Average match: <strong>${(avg*100).toFixed(0)}%</strong>.`;
+}
+
+function startRecordingUI() {
+  isRecording = true;
+  recordBtn.classList.add('recording');
+  recordBtn.textContent = '🎤 Listening…';
+}
+function stopRecordingUI() {
+  isRecording = false;
+  recordBtn.classList.remove('recording');
+  recordBtn.textContent = '🎤 Tap to Speak';
+}
+
+recordBtn.addEventListener('click', () => {
+  if (!recognition) return;
+  if (isRecording) {
+    try { recognition.stop(); } catch(e) {}
+    return;
+  }
+  resultEl.innerHTML = '';
+  startRecordingUI();
+  try { recognition.start(); }
+  catch(e) {
+    resultEl.innerHTML = `<div class="verdict bad">Could not start: ${e.message}</div>`;
+    stopRecordingUI();
+  }
+});
+
+nextBtn.addEventListener('click', () => {
+  idx = (idx + 1) % PROMPTS.length;
+  targetEl.textContent = PROMPTS[idx];
+  resultEl.innerHTML = '';
+});
+</script>
+</body>
+</html>
